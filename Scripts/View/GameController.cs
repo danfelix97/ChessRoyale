@@ -1,39 +1,100 @@
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 
+// Runs a match: owns the GameState, draws pieces, turns clicks into Moves, and
+// draws a simple on-screen UI (IMGUI, no Canvas setup needed).
+// Put this on the same GameObject as HexBoardView (e.g. "GameManager").
+// All rules come from Rules.cs; this script never decides legality itself.
 [RequireComponent(typeof(HexBoardView))]
 public class GameController : MonoBehaviour
 {
     [Header("Options")]
-    [SerializeField] bool useMeter = true;               // turn timer 
-    [SerializeField] bool player2IsRandomBot = false;    // play against the random bot
-    [SerializeField] float botDelay = 0.6f;              // seconds before bot moves
+    [SerializeField] bool useMeter = true;               // turn timer from the rules
+    [SerializeField] bool player2IsRandomBot = false;    // tick to play against the random bot
+    [SerializeField] float botDelay = 0.6f;              // seconds before the bot moves
 
-    // State 
+    [Header("Animations")]
+    [SerializeField] bool playAnimations = true;         // lunge, hit flash, damage numbers
+    [SerializeField, Range(0.05f, 0.4f)] float lungeOut = 0.12f;   // seconds to strike
+    [SerializeField, Range(0.05f, 0.4f)] float lungeBack = 0.14f;  // seconds to return
+    [SerializeField, Range(0.1f, 1.5f)] float lungeReach = 0.5f;   // fraction of the way to the target
+    [SerializeField, Range(0f, 0.3f)] float shakeSize = 0.08f;     // hit shake, in hex widths
+    [SerializeField] Color hitFlash = new Color(1f, 0.25f, 0.25f);
+    [SerializeField] Color damageColor = new Color(1f, 0.35f, 0.3f);
+    [SerializeField] Color healColor = new Color(0.4f, 1f, 0.5f);
+
+    [Header("Effect sprite sheets (optional, played on top of the code animation)")]
+    [SerializeField] EffectSheet attackEffect;           // slash on the target of an Attack
+    [SerializeField] EffectSheet zapEffect;              // burst on the target of a Zap
+    [SerializeField] EffectSheet healEffect;             // sparkle on a healed piece
+    [SerializeField] EffectSheet deathEffect;            // puff when a piece is destroyed
+
+    [Header("Piece art (leave a slot empty to use the placeholder circle)")]
+    [SerializeField] PieceSpriteSet player1Sprites;      // Player 1, bottom of the board (White)
+    [SerializeField] PieceSpriteSet player2Sprites;      // Player 2, top of the board (Black)
+    [SerializeField, Range(0.5f, 1.1f)] float pieceFill = 0.85f;   // how much of its hex a piece covers
+    [SerializeField] bool showHpText = true;             // "3/5" under each piece
+
+    [Header("Piece frames (optional, drawn behind each piece)")]
+    [SerializeField] Sprite player1Frame;                // frame behind Player 1's pieces
+    [SerializeField] Sprite player2Frame;                // frame behind Player 2's pieces
+    [Tooltip("Frame size as a fraction of the hex's width. About 0.72 keeps a square frame's " +
+             "corners inside the hex; raise it to let frames overlap neighboring hexes.")]
+    [SerializeField, Range(0.4f, 1.2f)] float frameFill = 0.72f;
+
+    [Header("Player / enemy corner panels (optional)")]
+    [SerializeField] Sprite player1Panel;                // bottom-left corner of the board view (you)
+    [SerializeField] Sprite player2Panel;                // top-right corner of the board view (enemy)
+    [Tooltip("Panel size as a fraction of the board view's height. Panels shrink automatically " +
+             "if they would cover board cells.")]
+    [SerializeField, Range(0.1f, 0.4f)] float panelSize = 0.26f;
+
+    [Header("Health bars (optional, replace the HP numbers)")]
+    [Tooltip("Bar sprites ordered FULL first and EMPTY last, for example 5 sprites: full, 3/4, 1/2, " +
+             "1/4, empty. Tip: select all the files of one set in the Project window and drag them " +
+             "onto this field's name. While bars are assigned, the HP numbers are hidden.")]
+    [SerializeField] Sprite[] hpBarSteps;
+    [Tooltip("Bar width as a fraction of the hex's width.")]
+    [SerializeField, Range(0.3f, 1.2f)] float hpBarWidth = 0.62f;
+    [Tooltip("How far below a piece's center the bar sits, in hex widths.")]
+    [SerializeField, Range(0f, 0.6f)] float hpBarDrop = 0.40f;
+
+    // ---------- State ----------
 
     HexBoardView board;
     Camera cam;
     GameState state;
     readonly List<Move> legal = new List<Move>();
     readonly HashSet<Move> legalSet = new HashSet<Move>();
-    readonly List<string> moveLog = new List<string>();   // one line per move
+    readonly List<string> moveLog = new List<string>();   // one line per move, for later AI learning
     readonly System.Random rng = new System.Random();
 
     public IReadOnlyList<string> MoveLog => moveLog;
 
     enum Mode { None, Piece, Deploy, Zap, Heal, MergeFirst, MergeSecond }
     Mode mode = Mode.None;
-    int selectedPieceId = -1;     // Piece 
-    int selectedHandIndex = -1;   // Deploy
-    int inspectId = -1;           // Piece in info box
+    int selectedPieceId = -1;     // Piece mode, or the first piece in MergeSecond
+    int selectedHandIndex = -1;   // Deploy mode
+    int inspectId = -1;           // piece shown in the info box
 
     float turnDeadline;
     float botActAt;
     string lastAction = "";
 
-    // Piece drawing (maybe temp)
+    // ---------- Piece drawing ----------
 
     readonly Dictionary<int, SpriteRenderer> pieceViews = new Dictionary<int, SpriteRenderer>();
+    readonly Dictionary<int, SpriteRenderer> frameViews = new Dictionary<int, SpriteRenderer>();
+
+    // Corner panels (player / enemy name plates)
+    SpriteRenderer panel1View, panel2View;
+    Vector3 panel1Center, panel2Center;
+    float panelSide;
+
+    // Health bars (one per piece, plus one per King in the corner panels)
+    readonly Dictionary<int, SpriteRenderer> hpBarViews = new Dictionary<int, SpriteRenderer>();
+    SpriteRenderer kingBar1, kingBar2;
     Sprite circleSprite;
 
     static readonly Color P1Color = new Color(0.22f, 0.43f, 0.90f);
@@ -45,7 +106,7 @@ public class GameController : MonoBehaviour
     static readonly Color MergeColor = new Color(0.80f, 0.70f, 0.95f);
     static readonly Color HealColor = new Color(0.55f, 0.95f, 0.78f);
 
-    // UI layout (goes with screen height)
+    // ---------- UI layout (in virtual units; scaled with screen height) ----------
 
     const float TopBarH = 64f;
     const float BottomBarH = 118f;
@@ -60,12 +121,23 @@ public class GameController : MonoBehaviour
 
     float UiScale => Mathf.Clamp(Screen.height / 720f, 0.8f, 2.5f);
 
+    // ======================================================================
     // Lifecycle
+    // ======================================================================
 
     void Start()
     {
         board = GetComponent<HexBoardView>();
         cam = Camera.main;
+
+        // Settings chosen in the main menu. Pressing Play directly in this scene keeps the
+        // Inspector values above, so you can still test without going through the menu.
+        if (GameSettings.HasChoice)
+        {
+            player2IsRandomBot = GameSettings.VsBot;
+            useMeter = SettingsData.UseMeter;
+        }
+
         circleSprite = MakeCircleSprite();
         board.OnCellClicked += HandleCellClicked;
         FitCameraRect();
@@ -83,6 +155,10 @@ public class GameController : MonoBehaviour
         moveLog.Clear();
         lastAction = "";
         inspectId = -1;
+        StopAllCoroutines();
+        animHold.Clear();
+        floaters.Clear();
+        busyUntil = 0f;
         AfterStateChange();
     }
 
@@ -90,6 +166,7 @@ public class GameController : MonoBehaviour
     {
         FitCameraRect();
         if (Rules.GetOutcome(state) != Outcome.Ongoing) return;
+        if (Busy) { turnDeadline += Time.deltaTime; botActAt += Time.deltaTime; return; }   // wait for the animation
 
         if (IsBotTurn())
         {
@@ -100,7 +177,7 @@ public class GameController : MonoBehaviour
         if (useMeter && Time.time >= turnDeadline) Play(Move.Timeout());
     }
 
-    // board is within the UI
+    // Shrinks the camera's viewport so the board sits between the UI bars.
     void FitCameraRect()
     {
         float s = UiScale;
@@ -117,7 +194,9 @@ public class GameController : MonoBehaviour
     bool IsBotTurn() =>
         player2IsRandomBot && state.Current == Owner.P2 && Rules.GetOutcome(state) == Outcome.Ongoing;
 
+    // ======================================================================
     // Playing moves
+    // ======================================================================
 
     void Play(Move m)
     {
@@ -126,11 +205,288 @@ public class GameController : MonoBehaviour
         moveLog.Add($"{who}\tturn {state.Me.TurnsTaken + 1}\t{m}");
         Debug.Log(lastAction);
 
+        AnimPlan plan = PlanAnimation(m);
         Rules.ApplyInPlace(state, m);
         AfterStateChange();
+        StartAnimation(plan);
     }
 
-    // Called AFTER EVERY MOVE & refresh moves, pieces, timers
+    // ======================================================================
+    // Animations (all code-driven, no clips needed)
+    // ======================================================================
+
+    class AnimPlan
+    {
+        public MoveKind Kind;
+        public int AttackerId = -1, TargetId = -1;
+        public int Amount;
+        public bool Killed;
+        public Vector3 TargetWorld;
+    }
+
+    class Floater { public Vector3 World; public string Text; public Color Color; public float Start; }
+
+    const float FloaterLife = 0.9f;
+    const float HitAnimTime = 0.40f;
+    const float KillAnimTime = 0.60f;
+
+    readonly HashSet<int> animHold = new HashSet<int>();   // dead pieces whose views stay until faded out
+    readonly List<Floater> floaters = new List<Floater>();
+    float busyUntil;
+
+    bool Busy => Time.time < busyUntil;
+
+    // Looks at the move BEFORE it is applied, while the target still exists.
+    AnimPlan PlanAnimation(Move m)
+    {
+        if (!playAnimations) return null;
+        if (m.Kind != MoveKind.Attack && m.Kind != MoveKind.Zap && m.Kind != MoveKind.Heal) return null;
+
+        Piece target = FindPiece(m.TargetId);
+        if (target == null) return null;
+
+        var plan = new AnimPlan { Kind = m.Kind, TargetId = target.Id, TargetWorld = board.HexToWorld(target.Pos) };
+        if (m.Kind == MoveKind.Attack)
+        {
+            Piece attacker = FindPiece(m.PieceId);
+            if (attacker == null) return null;
+            plan.AttackerId = attacker.Id;
+            plan.Amount = Mathf.Min(attacker.Damage, target.Hp);
+            plan.Killed = target.Hp <= attacker.Damage;
+        }
+        else if (m.Kind == MoveKind.Zap)
+        {
+            plan.Amount = Mathf.Min(GameConfig.ZapDamage, target.Hp);
+            plan.Killed = target.Hp <= GameConfig.ZapDamage;
+        }
+        else
+        {
+            plan.Amount = Mathf.Min(GameConfig.HealAmount, target.MaxHp - target.Hp);
+        }
+
+        if (plan.Killed) animHold.Add(plan.TargetId);   // keep the dead piece's sprites alive
+        return plan;
+    }
+
+    void StartAnimation(AnimPlan plan)
+    {
+        if (plan == null) return;
+        busyUntil = Time.time + (plan.Killed ? KillAnimTime : HitAnimTime);
+        StartCoroutine(HitRoutine(plan));
+    }
+
+    void CollectViews(int id, List<Transform> list)
+    {
+        if (pieceViews.TryGetValue(id, out SpriteRenderer a)) list.Add(a.transform);
+        if (frameViews.TryGetValue(id, out SpriteRenderer b)) list.Add(b.transform);
+        if (hpBarViews.TryGetValue(id, out SpriteRenderer c)) list.Add(c.transform);
+    }
+
+    void RemoveViews(int id)
+    {
+        if (pieceViews.TryGetValue(id, out SpriteRenderer a)) { Destroy(a.gameObject); pieceViews.Remove(id); }
+        if (frameViews.TryGetValue(id, out SpriteRenderer b)) { Destroy(b.gameObject); frameViews.Remove(id); }
+        if (hpBarViews.TryGetValue(id, out SpriteRenderer c)) { Destroy(c.gameObject); hpBarViews.Remove(id); }
+    }
+
+    void AddFloater(Vector3 world, string text, Color color)
+    {
+        floaters.Add(new Floater { World = world, Text = text, Color = color, Start = Time.time });
+    }
+
+    // Plays a sprite-sheet effect once at a world position, then removes it.
+    void SpawnEffect(EffectSheet e, Vector3 world)
+    {
+        if (!playAnimations || e == null) return;
+        Sprite[] frames = e.GetFrames();
+        if (frames == null || frames.Length == 0) return;
+        StartCoroutine(EffectRoutine(e, frames, world));
+    }
+
+    IEnumerator EffectRoutine(EffectSheet e, Sprite[] frames, Vector3 world)
+    {
+        var go = new GameObject("Effect");
+        go.transform.SetParent(transform, false);
+        go.transform.position = world;
+        var sr = go.AddComponent<SpriteRenderer>();
+        sr.sortingOrder = 5;   // above pieces (3) and HP bars (4)
+        sr.sprite = frames[0];
+
+        float hexW = board.HexSize * 1.7320508f;
+        float spriteW = frames[0].bounds.size.x;
+        float scale = spriteW > 0.0001f ? hexW * e.size / spriteW : 1f;
+        go.transform.localScale = new Vector3(scale, scale, 1f);
+        if (e.randomRotation) go.transform.localRotation = Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+
+        float frameTime = 1f / Mathf.Max(1f, e.fps);
+        for (int i = 0; i < frames.Length; i++)
+        {
+            if (sr == null) yield break;
+            sr.sprite = frames[i];
+            for (float t = 0f; t < frameTime; t += Time.deltaTime) yield return null;
+        }
+        if (go != null) Destroy(go);
+    }
+
+    static float Smooth(float t) { t = Mathf.Clamp01(t); return t * t * (3f - 2f * t); }
+
+    IEnumerator HitRoutine(AnimPlan plan)
+    {
+        float hexW = board.HexSize * 1.7320508f;
+
+        // ---- Heal: just a green number ----
+        if (plan.Kind == MoveKind.Heal)
+        {
+            SpawnEffect(healEffect, plan.TargetWorld);
+            if (plan.Amount > 0) AddFloater(plan.TargetWorld, "+" + plan.Amount, healColor);
+            yield break;
+        }
+
+        // ---- Lunge (attacks only) ----
+        if (plan.Kind == MoveKind.Attack)
+        {
+            var att = new List<Transform>();
+            CollectViews(plan.AttackerId, att);
+            var start = new List<Vector3>();
+            for (int i = 0; i < att.Count; i++) start.Add(att[i].position);
+
+            if (att.Count > 0)
+            {
+                Vector3 dir = plan.TargetWorld - start[0];
+                float len = Mathf.Sqrt(dir.x * dir.x + dir.y * dir.y);
+                Vector3 offset = len > 0.001f
+                    ? dir * (Mathf.Min(len * lungeReach, hexW * 1.2f) / len)
+                    : Vector3.zero;
+
+                for (float t = 0f; t < lungeOut; t += Time.deltaTime)
+                {
+                    float k = Smooth(t / lungeOut);
+                    for (int i = 0; i < att.Count; i++) if (att[i] != null) att[i].position = start[i] + offset * k;
+                    yield return null;
+                }
+                for (int i = 0; i < att.Count; i++) if (att[i] != null) att[i].position = start[i] + offset;
+            }
+
+            HitReaction(plan);
+
+            if (att.Count > 0)
+            {
+                Vector3 dir = plan.TargetWorld - start[0];
+                float len = Mathf.Sqrt(dir.x * dir.x + dir.y * dir.y);
+                Vector3 offset = len > 0.001f
+                    ? dir * (Mathf.Min(len * lungeReach, hexW * 1.2f) / len)
+                    : Vector3.zero;
+
+                for (float t = 0f; t < lungeBack; t += Time.deltaTime)
+                {
+                    float k = 1f - Smooth(t / lungeBack);
+                    for (int i = 0; i < att.Count; i++) if (att[i] != null) att[i].position = start[i] + offset * k;
+                    yield return null;
+                }
+                for (int i = 0; i < att.Count; i++) if (att[i] != null) att[i].position = start[i];
+            }
+        }
+        else
+        {
+            HitReaction(plan);   // Zap: no lunge
+        }
+
+        yield return ShakeAndFade(plan, hexW);
+    }
+
+    // Number pops up the moment the hit lands.
+    void HitReaction(AnimPlan plan)
+    {
+        SpawnEffect(plan.Kind == MoveKind.Zap ? zapEffect : attackEffect, plan.TargetWorld);
+        AddFloater(plan.TargetWorld, "-" + plan.Amount, damageColor);
+    }
+
+    IEnumerator ShakeAndFade(AnimPlan plan, float hexW)
+    {
+        var tv = new List<Transform>();
+        CollectViews(plan.TargetId, tv);
+        var basePos = new List<Vector3>();
+        for (int i = 0; i < tv.Count; i++) basePos.Add(tv[i].position);
+
+        SpriteRenderer body = null;
+        pieceViews.TryGetValue(plan.TargetId, out body);
+        Color original = body != null ? body.color : Color.white;
+
+        const float shakeTime = 0.22f;
+        for (float t = 0f; t < shakeTime; t += Time.deltaTime)
+        {
+            float k = t / shakeTime;
+            float dx = Mathf.Sin(t * 70f) * shakeSize * hexW * (1f - k);
+            if (body != null) body.color = Color.Lerp(hitFlash, original, k);
+            for (int i = 0; i < tv.Count; i++) if (tv[i] != null) tv[i].position = basePos[i] + new Vector3(dx, 0f, 0f);
+            yield return null;
+        }
+        for (int i = 0; i < tv.Count; i++) if (tv[i] != null) tv[i].position = basePos[i];
+
+        if (plan.Killed)
+        {
+            SpawnEffect(deathEffect, plan.TargetWorld);
+            // fade the dead piece out, then really remove it
+            var all = new List<SpriteRenderer>();
+            if (pieceViews.TryGetValue(plan.TargetId, out SpriteRenderer a)) all.Add(a);
+            if (frameViews.TryGetValue(plan.TargetId, out SpriteRenderer b)) all.Add(b);
+            if (hpBarViews.TryGetValue(plan.TargetId, out SpriteRenderer c)) all.Add(c);
+
+            const float fadeTime = 0.25f;
+            for (float t = 0f; t < fadeTime; t += Time.deltaTime)
+            {
+                float alpha = 1f - t / fadeTime;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    Color col = all[i].color;
+                    col.a = alpha;
+                    all[i].color = col;
+                }
+                yield return null;
+            }
+            RemoveViews(plan.TargetId);
+            animHold.Remove(plan.TargetId);
+        }
+        else if (body != null)
+        {
+            body.color = original;
+        }
+    }
+
+    // Floating damage / heal numbers, drawn in OnGUI.
+    void DrawFloaters(float s)
+    {
+        for (int i = floaters.Count - 1; i >= 0; i--)
+        {
+            Floater f = floaters[i];
+            float age = (Time.time - f.Start) / FloaterLife;
+            if (age >= 1f) { floaters.RemoveAt(i); continue; }
+
+            Vector3 sp = cam.WorldToScreenPoint(f.World);
+            float gx = sp.x / s;
+            float gy = (Screen.height - sp.y) / s - 18f - age * 40f;   // rises as it ages
+
+            Color c = f.Color;
+            c.a = 1f - age * age;
+            var shadow = new Color(0f, 0f, 0f, c.a);
+
+            GUI.Label(new Rect(gx - 59, gy - 11, 120, 30), f.Text, centerBigStyle(shadow));
+            GUI.Label(new Rect(gx - 60, gy - 12, 120, 30), f.Text, centerBigStyle(c));
+        }
+    }
+
+    GUIStyle floaterStyle;
+    GUIStyle centerBigStyle(Color c)
+    {
+        if (floaterStyle == null)
+        {
+            floaterStyle = new GUIStyle(labelStyle) { fontSize = 24, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
+        }
+        floaterStyle.normal.textColor = c;
+        return floaterStyle;
+    }
+
+    // Called after every move: refresh legal moves, pieces, timers.
     void AfterStateChange()
     {
         Rules.GetLegalMoves(state, legal);
@@ -178,11 +534,13 @@ public class GameController : MonoBehaviour
 
     static string PlayerName(Owner o) => o == Owner.P1 ? "Player 1" : "Player 2";
 
-    // Clicking stuff
+    // ======================================================================
+    // Click handling
+    // ======================================================================
 
     void HandleCellClicked(Hex cell)
     {
-        if (Rules.GetOutcome(state) != Outcome.Ongoing || IsBotTurn()) return;
+        if (Rules.GetOutcome(state) != Outcome.Ongoing || IsBotTurn() || Busy) return;
 
         Piece clicked = state.PieceAt(cell);
         inspectId = clicked != null ? clicked.Id : -1;
@@ -235,7 +593,7 @@ public class GameController : MonoBehaviour
                 break;
         }
 
-        // Otherwise: select piece with legal move or clear selection
+        // Otherwise: select one of my pieces that can act, or clear the selection.
         if (clicked != null && clicked.Owner == state.Current && !clicked.Summoned)
         {
             mode = Mode.Piece;
@@ -263,7 +621,7 @@ public class GameController : MonoBehaviour
         return false;
     }
 
-    // Buttons 
+    // ---------- Buttons ----------
 
     void OnCardPressed(int handIndex)
     {
@@ -282,7 +640,7 @@ public class GameController : MonoBehaviour
         RefreshHighlights();
     }
 
-    // Selection and highlights 
+    // ---------- Selection and highlights ----------
 
     void ClearSelection()
     {
@@ -360,7 +718,9 @@ public class GameController : MonoBehaviour
         }
     }
 
-    // Piece sprites (placeholder circles; swap in real art later) TEMP ART FOR SPRITES TO REPLACE LATER ON
+    // ======================================================================
+    // Piece sprites (placeholder circles; swap in real art later)
+    // ======================================================================
 
     static Sprite MakeCircleSprite()
     {
@@ -383,7 +743,261 @@ public class GameController : MonoBehaviour
         return Sprite.Create(tex, new Rect(0, 0, n, n), new Vector2(0.5f, 0.5f), n);   // 1 unit wide
     }
 
-    // SPRITES MATCH GAMESTATE: create, move, recolor, remove
+    // ======================================================================
+    // Player / enemy corner panels
+    // ======================================================================
+
+    const float PanelPad = 0.2f;   // world units between a panel and the edge of the board view
+
+    void LateUpdate()
+    {
+        UpdatePanels();
+    }
+
+    // Keeps one framed panel in the bottom-left corner of the board view (Player 1) and one in
+    // the top-right corner (Player 2). They follow the camera, so they stay in the corners when
+    // the window is resized, and shrink if the view is so narrow they would cover board cells.
+    void UpdatePanels()
+    {
+        if (board == null || cam == null || state == null) return;
+
+        panel1View = EnsurePanelView(panel1View, player1Panel, "Panel Player 1");
+        panel2View = EnsurePanelView(panel2View, player2Panel, "Panel Player 2");
+        if (panel1View == null && panel2View == null) return;
+
+        float halfH = cam.orthographicSize;
+        float halfW = halfH * cam.aspect;
+        Vector3 c = cam.transform.position;
+
+        panelSide = FitPanelSide(c, halfW, halfH);
+        float half = panelSide / 2f;
+        panel2Center = new Vector3(c.x + halfW - PanelPad - half, c.y + halfH - PanelPad - half, 0f);
+        panel1Center = new Vector3(c.x - halfW + PanelPad + half, c.y - halfH + PanelPad + half, 0f);
+
+        PlacePanel(panel1View, panel1Center, Owner.P1);
+        PlacePanel(panel2View, panel2Center, Owner.P2);
+
+        SyncKingBar(ref kingBar1, panel1View, panel1Center, Owner.P1);
+        SyncKingBar(ref kingBar2, panel2View, panel2Center, Owner.P2);
+    }
+
+    // ======================================================================
+    // Health bars
+    // ======================================================================
+
+    bool HasHpBars => hpBarSteps != null && hpBarSteps.Length >= 2 && hpBarSteps[0] != null;
+
+    // Picks the bar sprite for a health value. Sprites are ordered full -> empty, and a piece that
+    // is still alive never shows the "empty" sprite.
+    Sprite HpBarFor(int hp, int maxHp)
+    {
+        if (!HasHpBars) return null;
+        int n = hpBarSteps.Length;
+        float f = maxHp > 0 ? Mathf.Clamp01((float)hp / maxHp) : 0f;
+        int idx = Mathf.RoundToInt((1f - f) * (n - 1));
+        if (hp > 0) idx = Mathf.Min(idx, n - 2);
+        return hpBarSteps[Mathf.Clamp(idx, 0, n - 1)];
+    }
+
+    // The bar under one piece: created when needed, swapped as HP changes, removed when unused.
+    void SyncHpBar(Piece p, float hexWidth)
+    {
+        Sprite bar = HpBarFor(p.Hp, p.MaxHp);
+        if (bar == null)
+        {
+            if (hpBarViews.TryGetValue(p.Id, out SpriteRenderer old))
+            {
+                Destroy(old.gameObject);
+                hpBarViews.Remove(p.Id);
+            }
+            return;
+        }
+
+        if (!hpBarViews.TryGetValue(p.Id, out SpriteRenderer v))
+        {
+            var go = new GameObject($"HpBar {p.Id}");
+            go.transform.SetParent(transform, false);
+            v = go.AddComponent<SpriteRenderer>();
+            v.sortingOrder = 4;   // above the piece art (3)
+            hpBarViews[p.Id] = v;
+        }
+
+        Vector3 pos = board.HexToWorld(p.Pos);
+        v.sprite = bar;
+        v.transform.position = new Vector3(pos.x, pos.y - hexWidth * hpBarDrop, 0f);
+        v.transform.localScale = Vector3.one * (hexWidth * hpBarWidth / bar.bounds.size.x);
+        v.color = p.Summoned ? new Color(1f, 1f, 1f, 0.55f) : Color.white;
+    }
+
+    // The King's bar inside a corner panel, between the name and the Elixir line.
+    void SyncKingBar(ref SpriteRenderer view, SpriteRenderer panel, Vector3 center, Owner owner)
+    {
+        Sprite bar = null;
+        if (panel != null && HasHpBars)
+        {
+            Piece king = state.KingOf(owner);
+            bar = king != null
+                ? HpBarFor(king.Hp, king.MaxHp)
+                : HpBarFor(0, PieceStats.Get(PieceType.King).Hp);   // King destroyed: empty bar
+        }
+
+        if (bar == null)
+        {
+            if (view != null)
+            {
+                Destroy(view.gameObject);
+                view = null;
+            }
+            return;
+        }
+
+        if (view == null)
+        {
+            var go = new GameObject($"King bar {owner}");
+            go.transform.SetParent(transform, false);
+            view = go.AddComponent<SpriteRenderer>();
+            view.sortingOrder = 1;   // above the panel frame (0)
+        }
+
+        view.sprite = bar;
+        view.transform.position = new Vector3(center.x, center.y - panelSide * 0.03f, 0f);
+        view.transform.localScale = Vector3.one * (panelSide * 0.58f / bar.bounds.size.x);
+        view.color = panel.color;   // dims together with its panel
+    }
+
+    SpriteRenderer EnsurePanelView(SpriteRenderer view, Sprite sprite, string objectName)
+    {
+        if (sprite == null)
+        {
+            if (view != null) Destroy(view.gameObject);
+            return null;
+        }
+        if (view == null)
+        {
+            var go = new GameObject(objectName);
+            go.transform.SetParent(transform, false);
+            view = go.AddComponent<SpriteRenderer>();
+            view.sortingOrder = 0;
+        }
+        view.sprite = sprite;
+        return view;
+    }
+
+    // Cached result, so the search below only reruns when the view shape or Panel Size changes.
+    float fitHalfW, fitHalfH, fitPanelSize, fitSide;
+
+    // Largest side (at most panelSize of the view height and 30% of its width) at which the
+    // top-right panel covers no board cell. The board is symmetric under a half turn, so checking
+    // the top-right panel is enough for the bottom-left one too.
+    float FitPanelSide(Vector3 c, float halfW, float halfH)
+    {
+        if (Mathf.Approximately(halfW, fitHalfW) && Mathf.Approximately(halfH, fitHalfH) &&
+            Mathf.Approximately(panelSize, fitPanelSize))
+            return fitSide;
+
+        float maxSide = Mathf.Min(2f * halfH * panelSize, 2f * halfW * 0.3f);
+        float result = 0.4f;
+        for (float side = maxSide; side > 0.4f; side *= 0.94f)
+        {
+            float x0 = c.x + halfW - PanelPad - side;
+            float y0 = c.y + halfH - PanelPad - side;
+            if (PanelClear(x0, y0, side)) { result = side; break; }
+        }
+
+        fitHalfW = halfW; fitHalfH = halfH; fitPanelSize = panelSize; fitSide = result;
+        return result;
+    }
+
+    // True if no board cell lies under the square with lower-left corner (x0, y0). A 7x7 grid of
+    // sample points is dense enough that a cell (about 1 unit wide) cannot slip between them.
+    bool PanelClear(float x0, float y0, float side)
+    {
+        const int n = 7;
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                if (OnBoard(x0 + side * i / (n - 1), y0 + side * j / (n - 1))) return false;
+        return true;
+    }
+
+    bool OnBoard(float x, float y) => Board.IsOnBoard(board.WorldToHex(new Vector3(x, y, 0f)));
+
+    void PlacePanel(SpriteRenderer view, Vector3 center, Owner owner)
+    {
+        if (view == null) return;
+        float longest = Mathf.Max(view.sprite.bounds.size.x, view.sprite.bounds.size.y);
+        view.transform.position = center;
+        view.transform.localScale = Vector3.one * (panelSide / longest);
+
+        // The side whose turn it is stays bright; the other one is dimmed.
+        bool active = state.Current == owner && Rules.GetOutcome(state) == Outcome.Ongoing;
+        view.color = active ? Color.white : new Color(1f, 1f, 1f, 0.6f);
+    }
+
+    // Name, King HP and Elixir, drawn on top of a corner panel.
+    void DrawCornerPanel(float s, Owner owner, SpriteRenderer view, Vector3 center)
+    {
+        if (view == null) return;
+
+        Vector3 sp = cam.WorldToScreenPoint(center);
+        Vector3 edge = cam.WorldToScreenPoint(center + new Vector3(panelSide, 0f, 0f));
+        float px = Mathf.Abs(edge.x - sp.x) / s;   // panel width in GUI units
+        float gx = sp.x / s;
+        float gy = (Screen.height - sp.y) / s;
+
+        PlayerState ps = state.Player(owner);
+        Piece king = state.KingOf(owner);
+        string label = owner == Owner.P1 ? "Player 1" : (player2IsRandomBot ? "Bot" : "Player 2");
+        string kingText = king != null ? $"King {king.Hp}/{king.MaxHp}" : "King down";
+
+        pieceStyle.fontSize = Mathf.Max(9, Mathf.RoundToInt(px * 0.16f));
+        ShadowLabel(new Rect(gx - px / 2f, gy - px * 0.30f, px, px * 0.2f), label);
+
+        pieceStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(px * 0.12f));
+        if (!HasHpBars)   // with bars assigned, the King's HP is drawn as a bar instead
+            ShadowLabel(new Rect(gx - px / 2f, gy - px * 0.06f, px, px * 0.18f), kingText);
+        ShadowLabel(new Rect(gx - px / 2f, gy + px * 0.14f, px, px * 0.18f), $"Elixir {ps.Elixir}");
+    }
+
+    // The sprite for this piece, or null if none is assigned (then the circle is drawn).
+    Sprite ArtFor(Piece p)
+    {
+        PieceSpriteSet set = p.Owner == Owner.P1 ? player1Sprites : player2Sprites;
+        return set != null ? set.Get(p.Type) : null;
+    }
+
+    // The frame behind this piece's owner's pieces, or null if none is assigned.
+    Sprite FrameFor(Piece p) => p.Owner == Owner.P1 ? player1Frame : player2Frame;
+
+    // Create, move, resize or remove the frame drawn behind one piece.
+    void SyncFrame(Piece p, Sprite frame, float side)
+    {
+        if (frame == null)
+        {
+            if (frameViews.TryGetValue(p.Id, out SpriteRenderer old))
+            {
+                Destroy(old.gameObject);
+                frameViews.Remove(p.Id);
+            }
+            return;
+        }
+
+        if (!frameViews.TryGetValue(p.Id, out SpriteRenderer fr))
+        {
+            var go = new GameObject($"Frame {p.Id}");
+            go.transform.SetParent(transform, false);
+            fr = go.AddComponent<SpriteRenderer>();
+            fr.sortingOrder = 2;   // above highlights (1), below pieces (3)
+            frameViews[p.Id] = fr;
+        }
+
+        float longest = Mathf.Max(frame.bounds.size.x, frame.bounds.size.y);
+        fr.sprite = frame;
+        fr.transform.position = board.HexToWorld(p.Pos);
+        fr.transform.localScale = Vector3.one * (side / longest);
+        fr.color = p.Summoned ? new Color(1f, 1f, 1f, 0.55f) : Color.white;
+    }
+
+    // Make the sprites on screen match the GameState: create, move, recolor, remove.
     void SyncPieces()
     {
         var alive = new HashSet<int>();
@@ -393,23 +1007,43 @@ public class GameController : MonoBehaviour
             Piece p = state.Pieces[i];
             alive.Add(p.Id);
 
+            Sprite art = ArtFor(p);       // null = no sprite assigned, draw the placeholder circle
+            Sprite frame = FrameFor(p);   // null = no frame assigned
+
             if (!pieceViews.TryGetValue(p.Id, out SpriteRenderer sr))
             {
                 var go = new GameObject($"Piece {p.Id} {p.Type}");
                 go.transform.SetParent(transform, false);
                 sr = go.AddComponent<SpriteRenderer>();
-                sr.sprite = circleSprite;
-                sr.sortingOrder = 2;
+                sr.sprite = art == null ? circleSprite : art;
+                sr.sortingOrder = 3;   // above tiles (0), highlights (1) and frames (2)
                 pieceViews[p.Id] = sr;
             }
 
             float hexWidth = board.HexSize * Mathf.Sqrt(3f);
             sr.transform.position = board.HexToWorld(p.Pos);
-            sr.transform.localScale = Vector3.one * hexWidth * (p.IsMerged ? 0.95f : 0.80f);
 
-            Color c = p.Owner == Owner.P1 ? P1Color : P2Color;
-            if (p.Summoned) c.a = 0.55f;   // cannot act until its owner's next turn
+            Color c;
+            if (art == null)
+            {
+                sr.transform.localScale = Vector3.one * hexWidth * (p.IsMerged ? 0.95f : 0.80f);
+                c = p.Owner == Owner.P1 ? P1Color : P2Color;
+            }
+            else
+            {
+                // Fit the art inside the hex whatever its pixel size, keeping its proportions.
+                float longest = Mathf.Max(art.bounds.size.x, art.bounds.size.y);
+                float target = frame != null
+                    ? hexWidth * frameFill * (p.IsMerged ? 0.92f : 0.80f)   // sit inside the frame
+                    : hexWidth * (p.IsMerged ? pieceFill + 0.1f : pieceFill);
+                sr.transform.localScale = Vector3.one * (target / longest);
+                c = Color.white;   // draw the art in its own colors
+            }
+            if (p.Summoned) c.a = 0.55f;   // can't act until its owner's next turn
             sr.color = c;
+
+            SyncFrame(p, frame, hexWidth * frameFill);
+            SyncHpBar(p, hexWidth);
         }
 
         var dead = new List<int>();
@@ -417,12 +1051,25 @@ public class GameController : MonoBehaviour
             if (!alive.Contains(kv.Key)) dead.Add(kv.Key);
         for (int i = 0; i < dead.Count; i++)
         {
+            if (animHold.Contains(dead[i])) continue;   // still playing its death animation
             Destroy(pieceViews[dead[i]].gameObject);
             pieceViews.Remove(dead[i]);
+            if (frameViews.TryGetValue(dead[i], out SpriteRenderer deadFrame))
+            {
+                Destroy(deadFrame.gameObject);
+                frameViews.Remove(dead[i]);
+            }
+            if (hpBarViews.TryGetValue(dead[i], out SpriteRenderer deadBar))
+            {
+                Destroy(deadBar.gameObject);
+                hpBarViews.Remove(dead[i]);
+            }
         }
     }
 
-    // UI 
+    // ======================================================================
+    // UI (IMGUI)
+    // ======================================================================
 
     void EnsureStyles()
     {
@@ -467,6 +1114,9 @@ public class GameController : MonoBehaviour
         float H = Screen.height / s;
 
         DrawPieceLabels(s);
+        DrawFloaters(s);
+        DrawCornerPanel(s, Owner.P1, panel1View, panel1Center);
+        DrawCornerPanel(s, Owner.P2, panel2View, panel2Center);
         DrawTopBar(W);
         DrawRightPanel(W, H);
         DrawHandBar(W, H);
@@ -475,7 +1125,7 @@ public class GameController : MonoBehaviour
         if (outcome != Outcome.Ongoing) DrawGameOver(W, H, outcome);
     }
 
-    // Letters and HP drawn over each piece circle
+    // Letters and HP drawn over each piece circle.
     void DrawPieceLabels(float s)
     {
         Vector3 a = cam.WorldToScreenPoint(board.HexToWorld(new Hex(0, 0)));
@@ -491,12 +1141,33 @@ public class GameController : MonoBehaviour
             float gx = sp.x / s;
             float gy = (Screen.height - sp.y) / s;
 
-            string letter = char.ToUpper(p.Symbol).ToString() + (p.IsMerged ? "+" : "");
-            pieceStyle.fontSize = bigFont;
-            ShadowLabel(new Rect(gx - cellPx / 2f, gy - cellPx * 0.42f, cellPx, cellPx * 0.6f), letter);
+            if (ArtFor(p) == null)
+            {
+                // Placeholder circle: show the piece letter and HP.
+                string letter = char.ToUpper(p.Symbol).ToString() + (p.IsMerged ? "+" : "");
+                pieceStyle.fontSize = bigFont;
+                ShadowLabel(new Rect(gx - cellPx / 2f, gy - cellPx * 0.42f, cellPx, cellPx * 0.6f), letter);
 
-            pieceStyle.fontSize = smallFont;
-            ShadowLabel(new Rect(gx - cellPx / 2f, gy + cellPx * 0.04f, cellPx, cellPx * 0.3f), $"{p.Hp}/{p.MaxHp}");
+                if (!HasHpBars)
+                {
+                    pieceStyle.fontSize = smallFont;
+                    ShadowLabel(new Rect(gx - cellPx / 2f, gy + cellPx * 0.04f, cellPx, cellPx * 0.3f), $"{p.Hp}/{p.MaxHp}");
+                }
+            }
+            else
+            {
+                // Real art already shows the piece type, so draw only HP (low) and a merge badge.
+                if (showHpText && !HasHpBars)
+                {
+                    pieceStyle.fontSize = smallFont;
+                    ShadowLabel(new Rect(gx - cellPx / 2f, gy + cellPx * 0.24f, cellPx, cellPx * 0.3f), $"{p.Hp}/{p.MaxHp}");
+                }
+                if (p.IsMerged)
+                {
+                    pieceStyle.fontSize = bigFont;
+                    ShadowLabel(new Rect(gx + cellPx * 0.10f, gy - cellPx * 0.52f, cellPx * 0.4f, cellPx * 0.4f), "+");
+                }
+            }
         }
     }
 
@@ -565,7 +1236,7 @@ public class GameController : MonoBehaviour
         float y = area.y + 8f;
         float w = area.width - 20f;
         bool ongoing = Rules.GetOutcome(state) == Outcome.Ongoing;
-        bool humanTurn = ongoing && !IsBotTurn();
+        bool humanTurn = ongoing && !IsBotTurn() && !Busy;
         PlayerState me = state.Me;
 
         GUI.Label(new Rect(x, y, w, 26), $"{PlayerName(state.Current)}'s turn", titleStyle);
@@ -637,7 +1308,7 @@ public class GameController : MonoBehaviour
 
         PlayerState me = state.Me;
         bool ongoing = Rules.GetOutcome(state) == Outcome.Ongoing;
-        bool humanTurn = ongoing && !IsBotTurn();
+        bool humanTurn = ongoing && !IsBotTurn() && !Busy;
 
         // Elixir segments
         float y0 = area.y + 8f;
@@ -685,5 +1356,82 @@ public class GameController : MonoBehaviour
         GUI.Label(new Rect(box.x + 15f, box.y + 44f, box.width - 30f, 24f), reason, smallStyle);
         if (GUI.Button(new Rect(box.x + 15f, box.y + 86f, box.width - 30f, 36f), "Play again"))
             StartNewMatch();
+    }
+}
+
+// One side's six piece sprites. Shows up in the Inspector as six labeled slots.
+[System.Serializable]
+public class PieceSpriteSet
+{
+    public Sprite pawn;
+    public Sprite knight;
+    public Sprite bishop;
+    public Sprite rook;
+    public Sprite queen;
+    public Sprite king;
+
+    public Sprite Get(PieceType type)
+    {
+        switch (type)
+        {
+            case PieceType.Pawn:   return pawn;
+            case PieceType.Knight: return knight;
+            case PieceType.Bishop: return bishop;
+            case PieceType.Rook:   return rook;
+            case PieceType.Queen:  return queen;
+            default:               return king;
+        }
+    }
+}
+
+
+// One row of a sprite sheet = one colour of an effect. Slice the sheet in Unity
+// (Sprite Mode Multiple, Grid By Cell Size 64x64), then drag ALL its slices onto Sprites.
+[System.Serializable]
+public class EffectSheet
+{
+    [Tooltip("All slices of the sheet (select them in the Project window and drag onto this field).")]
+    public Sprite[] sprites;
+    [Tooltip("Frames per row in the sheet: 10 for a 640px-wide sheet, 9 for 576px, 8 for 512px.")]
+    public int columns = 10;
+    [Tooltip("Which colour row to play, counting from 0 at the top.")]
+    public int row = 0;
+    public float fps = 24f;
+    [Tooltip("Size in hex widths.")]
+    public float size = 1.2f;
+    public bool randomRotation = false;
+
+    [System.NonSerialized] Sprite[] cache;
+    [System.NonSerialized] int cachedRow = -1, cachedColumns = -1;
+
+    // Sorts the slices by the number at the end of their names (Sheet_0, Sheet_1, ... Sheet_10)
+    // so the order is right no matter how they were dragged in, then returns one row.
+    public Sprite[] GetFrames()
+    {
+        if (sprites == null || sprites.Length == 0 || columns < 1) return null;
+        if (cache != null && cachedRow == row && cachedColumns == columns) return cache;
+
+        var list = new List<Sprite>();
+        for (int i = 0; i < sprites.Length; i++) if (sprites[i] != null) list.Add(sprites[i]);
+        list.Sort((a, b) => IndexOf(a).CompareTo(IndexOf(b)));
+
+        var frames = new List<Sprite>();
+        for (int i = 0; i < list.Count; i++)
+            if (i / columns == row) frames.Add(list[i]);
+
+        cache = frames.ToArray();
+        cachedRow = row;
+        cachedColumns = columns;
+        return cache;
+    }
+
+    static int IndexOf(Sprite sp)
+    {
+        string n = sp.name;
+        int end = n.Length;
+        int start = end;
+        while (start > 0 && n[start - 1] >= '0' && n[start - 1] <= '9') start--;
+        int v;
+        return start < end && int.TryParse(n.Substring(start), out v) ? v : 0;
     }
 }
